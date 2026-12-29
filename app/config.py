@@ -70,7 +70,8 @@ def load_settings(env_file: str | Path | None = None) -> Settings:
             "GOOGLE_CLIENT_SECRET_FILE must point to an existing absolute file outside the repository"
         )
 
-    if not _EMAIL_PATTERN.fullmatch(account_email):
+    if (not _EMAIL_PATTERN.fullmatch(account_email)
+            or account_email.casefold() == "your-dedicated-test-account@gmail.com"):
         raise ConfigurationError("GOOGLE_ACCOUNT_EMAIL must be a valid email address")
 
     scopes = tuple(scope.strip() for scope in scopes_value.split(",") if scope.strip())

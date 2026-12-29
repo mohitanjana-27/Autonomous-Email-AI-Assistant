@@ -12,6 +12,7 @@ from app.config import (
 
 @pytest.fixture
 def configured_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    monkeypatch.setattr("app.config.load_dotenv", lambda **kwargs: None)
     credentials = tmp_path / "client_secret.json"
     credentials.write_text("{}", encoding="utf-8")
     monkeypatch.setenv("GOOGLE_CLIENT_SECRET_FILE", str(credentials))
@@ -77,4 +78,9 @@ def test_rejects_missing_credentials_file(
     )
 
     with pytest.raises(ConfigurationError, match="existing absolute file"):
+        load_settings()
+
+def test_rejects_placeholder_account(configured_environment: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GOOGLE_ACCOUNT_EMAIL", "your-dedicated-test-account@gmail.com")
+    with pytest.raises(ConfigurationError, match="valid email address"):
         load_settings()

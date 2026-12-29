@@ -22,3 +22,33 @@ The application rejects credentials stored inside the repository and rejects any
 ```bash
 python3 -m pytest -q tests/unit/test_config.py
 ```
+
+## Connect the synthetic Gmail mailbox
+
+With the virtual environment active, run:
+
+```bash
+python -m app.cli connect
+python -m app.cli status
+python -m app.cli read --limit 5
+python -m app.cli read --limit 5 --show-excerpts
+python -m app.cli disconnect
+```
+
+Connect opens Google's consent screen and requests Gmail read-only access.
+Select the dedicated synthetic account. Tokens are encrypted locally using a
+key in macOS Keychain and stored outside the repository, beside the OAuth client
+file. Status rechecks identity and refreshes the token when needed. Reconnect
+if authorization expires. Disconnect revokes the grant before removing the
+local token; if revocation fails, retry or revoke via Google Account connections.
+The read command uses an allowlist of three Gmail MCP read tools and searches
+the last seven days of the Inbox. The default output is a count; excerpts
+require an explicit flag. The bounded demo is not a complete sync.
+
+Gmail MCP does not currently publish an account-profile tool. Until February 1,
+2027, the CLI uses the Gmail REST profile endpoint solely to validate the
+authenticated email address with the existing read-only scope. Message access
+is exclusively via MCP. The identity check fails closed from that date until
+the permitted identity verification route is reviewed.
+
+Run all mocked tests with `python -m pytest -q`.
