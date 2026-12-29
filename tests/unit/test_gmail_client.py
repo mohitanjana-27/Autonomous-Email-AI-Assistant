@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from mcp.types import CallToolResult, TextContent
 
 from app.accounts import AccountError
 from app.gmail.client import _call, read_recent
@@ -27,7 +28,7 @@ def test_search_and_read_only_eligible_messages():
         {**valid, "plaintextBody": "Synthetic message"},
     ]
     session = SimpleNamespace(call_tool=AsyncMock(side_effect=[
-        SimpleNamespace(isError=False, structuredContent=data) for data in results
+        CallToolResult(content=[], is_error=False, structured_content=data) for data in results
     ]))
     messages = asyncio.run(read_recent(session))
     assert len(messages) == 1
@@ -38,7 +39,25 @@ def test_search_and_read_only_eligible_messages():
 
 
 def test_empty_search():
-    session = SimpleNamespace(call_tool=AsyncMock(return_value=SimpleNamespace(
-        isError=False, structuredContent={}
-    )))
+    session = SimpleNamespace(call_tool=AsyncMock(return_value=CallToolResult(content=[], is_error=False, structured_content={})))
     assert asyncio.run(read_recent(session)) == []
+
+
+def test_json_wire_response_uses_sdk_field_names():
+    result = CallToolResult.model_validate({
+        "content": [{"type": "text", "text": "{}"}], "isError": False,
+        "structuredContent": {},
+    })
+    session = SimpleNamespace(call_tool=AsyncMock(return_value=result))
+    assert asyncio.run(_call(session, "search_threads", {})) == {}
+
+
+def test_provider_error_is_classified_without_leaking_text():
+    result = CallToolResult(
+        content=[TextContent(type="text", text="invalid token: PRIVATE_DETAIL")],
+        is_error=True,
+    )
+    session = SimpleNamespace(call_tool=AsyncMock(return_value=result))
+    with pytest.raises(AccountError, match="invalid token") as exc:
+        asyncio.run(_call(session, "search_threads", {}))
+    assert "PRIVATE_DETAIL" not in str(exc.value)

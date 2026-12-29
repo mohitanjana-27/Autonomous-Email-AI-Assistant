@@ -1,26 +1,66 @@
 """Restricted Gmail MCP client for the interactive synthetic mailbox demo."""
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 
 import httpx2
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
-from mcp.types import TextContent
+from mcp.types import CallToolResult, TextContent
 
 from app.accounts import AccountError, connected_credentials
 from app.config import GOOGLE_GMAIL_MCP_ENDPOINT, Settings
 
 _ALLOWED = {"search_threads", "get_thread", "get_message"}
+_PROVIDER_CODES = {
+    "UNAUTHENTICATED", "PERMISSION_DENIED", "INVALID_ARGUMENT",
+    "RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED",
+    "NOT_FOUND", "FAILED_PRECONDITION", "INTERNAL",
+}
+
+
+def _safe_failure(error: BaseException) -> str:
+    """Report exception types and status codes only; never dump response data."""
+    if isinstance(error, BaseExceptionGroup):
+        return "; ".join(_safe_failure(child) for child in error.exceptions)
+    if isinstance(error, AccountError):
+        return str(error)
+    if isinstance(error, httpx2.HTTPStatusError):
+        return f"HTTP {error.response.status_code}"
+    return type(error).__name__
+
+
+def _provider_code(result) -> str:
+    # Match only fixed, known provider status identifiers, not arbitrary text.
+    for part in getattr(result, "content", []):
+        if isinstance(part, TextContent):
+            for code in re.findall(r"\b[A-Z_]{5,}\b", part.text):
+                if code in _PROVIDER_CODES:
+                    return code
+                lowered = part.text.casefold()
+            for phrase, label in (
+                ("invalid token", "invalid token"),
+                ("invalid argument", "invalid argument"),
+                ("permission denied", "permission denied"),
+                ("not enabled", "API not enabled"),
+                ("unauthorized", "unauthorized"),
+                ("quota", "quota error"),
+            ):
+                if phrase in lowered:
+                    return label
+    return "unspecified tool error"
 
 
 async def _call(session, name: str, arguments: dict) -> dict:
     if name not in _ALLOWED:
         raise AccountError("Gmail tool is not allowed.")
     result = await session.call_tool(name, arguments)
-    if getattr(result, "isError", True):
-        raise AccountError("Gmail MCP read failed.")
-    data = result.structuredContent
+    if not isinstance(result, CallToolResult):
+        raise AccountError("Unexpected Gmail MCP result type.")
+    if result.is_error:
+        raise AccountError(f"Gmail MCP {name} failed: {_provider_code(result)}.")
+    data = result.structured_content
     if data is None:
         try:
             if len(result.content) != 1 or not isinstance(result.content[0], TextContent):
@@ -59,7 +99,7 @@ async def read_recent(session, limit: int = 5) -> list[dict]:
     pages = set()
     # Bound the interactive demo, not a completeness guarantee.
     for _ in range(5):
-        args = {"query": "in:inbox newer_than:7d -in:spam -in:trash -in:drafts",
+        args = {"query": "in:inbox newer_than:7d",
                 "pageSize": 10, "view": "THREAD_VIEW_IDS_ONLY"}
         if page:
             args["pageToken"] = page
@@ -93,6 +133,7 @@ async def demo_messages(settings: Settings, limit: int = 5) -> list[dict]:
     if settings.google_gmail_mcp_endpoint != GOOGLE_GMAIL_MCP_ENDPOINT:
         raise AccountError("Unexpected Gmail MCP endpoint.")
     credentials = connected_credentials(settings)
+    stage = "opening transport"
     try:
         async with httpx2.AsyncClient(
             headers={"Authorization": f"Bearer {credentials.token}"},
@@ -103,7 +144,9 @@ async def demo_messages(settings: Settings, limit: int = 5) -> list[dict]:
                 settings.google_gmail_mcp_endpoint, http_client=http
             ) as (reader, writer):
                 async with ClientSession(reader, writer, read_timeout_seconds=30) as session:
+                    stage = "initializing session"
                     await session.initialize()
+                    stage = "searching and reading messages"
                     return await read_recent(session, limit)
-    except Exception:
-        raise AccountError("Gmail MCP read failed. Check connection and service availability.") from None
+    except Exception as exc:
+        raise AccountError(f"Gmail MCP failed while {stage}: {_safe_failure(exc).rstrip(chr(46))}.") from None
