@@ -11,10 +11,12 @@ from pathlib import Path
 import keyring
 import requests
 from cryptography.fernet import Fernet, InvalidToken
+from google.auth.exceptions import RefreshError, TransportError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 
+from app.audit import audit_operation
 from app.config import GMAIL_READONLY_SCOPE, Settings
 
 SERVICE = "autonomous-email-ai-assistant"
@@ -25,6 +27,30 @@ TOKEN_URI = "https://oauth2.googleapis.com/token"
 
 class AccountError(RuntimeError):
     """Safe account error suitable for display without credential details."""
+
+
+class ReconnectRequired(AccountError):
+    """Authorization is no longer usable; the owner must reconnect."""
+
+
+def _pending_path(settings: Settings) -> Path:
+    return settings.google_client_secret_file.parent / "disconnect-pending"
+
+
+def _require_active(settings: Settings) -> None:
+    if _pending_path(settings).exists():
+        raise AccountError("Disconnect pending. Retry disconnect before reconnecting or reading.")
+
+
+def _mark_disconnect_pending(settings: Settings) -> None:
+    path = _pending_path(settings)
+    if path.parent.stat().st_mode & 0o077:
+        raise AccountError("Credential directory must have owner-only permissions.")
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+    except OSError:
+        raise AccountError("Unable to record pending disconnect.") from None
 
 
 def _check_grant(credentials: Credentials) -> None:
@@ -40,7 +66,7 @@ def _check_grant(credentials: Credentials) -> None:
         raise AccountError("Unexpected OAuth token endpoint.")
 
 
-def verify_account(settings: Settings, credentials: Credentials) -> None:
+def _verify_account(settings: Settings, credentials: Credentials) -> None:
     """Verify identity only; never retrieve messages from the REST API."""
     _check_grant(credentials)
     # The published MCP toolset lacks a profile tool. Disable this temporary
@@ -55,6 +81,8 @@ def verify_account(settings: Settings, credentials: Credentials) -> None:
             timeout=15,
             allow_redirects=False,
         )
+        if response.status_code == 401:
+            raise ReconnectRequired("Google rejected the access token; reconnect required.")
         if response.status_code != 200:
             raise AccountError("Google could not verify the connected account.")
         email = response.json().get("emailAddress", "")
@@ -62,6 +90,11 @@ def verify_account(settings: Settings, credentials: Credentials) -> None:
         raise AccountError("Google could not verify the connected account.") from None
     if not isinstance(email, str) or email.casefold() != settings.google_account_email.casefold():
         raise AccountError("Incorrect Google account. Reconnect using the dedicated test account.")
+
+
+def verify_account(settings: Settings, credentials: Credentials) -> None:
+    with audit_operation(settings, "verify_account"):
+        _verify_account(settings, credentials)
 
 
 class TokenStore:
@@ -110,7 +143,7 @@ class TokenStore:
             credentials = Credentials.from_authorized_user_info(data)
             _check_grant(credentials)
             return credentials
-        except (InvalidToken, ValueError, OSError, KeyError):
+        except (InvalidToken, ValueError, OSError, KeyError, keyring.errors.KeyringError):
             raise AccountError("Stored credentials cannot be loaded; reconnect required.") from None
 
     def clear(self) -> None:
@@ -119,6 +152,12 @@ class TokenStore:
 
 def connect(settings: Settings) -> Credentials:
     """Authorize interactively, check identity and scope, then persist."""
+    _require_active(settings)
+    with audit_operation(settings, "connect"):
+        return _connect(settings)
+
+
+def _connect(settings: Settings) -> Credentials:
     try:
         flow = InstalledAppFlow.from_client_secrets_file(
             str(settings.google_client_secret_file),
@@ -141,35 +180,56 @@ def connect(settings: Settings) -> Credentials:
     return credentials
 
 
-def connected_credentials(settings: Settings) -> Credentials:
+def connected_credentials(settings: Settings, *, force_refresh: bool = False) -> Credentials:
     """Refresh if necessary, verify identity before reading, and save updates."""
+    _require_active(settings)
     store = TokenStore(settings)
     credentials = store.load()
-    refreshed = not credentials.valid
+    refreshed = force_refresh or not credentials.valid
     if refreshed:
-        try:
-            credentials.refresh(Request())
-        except Exception:
-            raise AccountError("Google authorization expired or refresh failed; reconnect required.") from None
-    verify_account(settings, credentials)
-    if refreshed:
-        store.save(credentials)
+        with audit_operation(settings, "refresh"):
+            try:
+                credentials.refresh(Request())
+            except RefreshError as exc:
+                if exc.retryable:
+                    raise AccountError("Temporary Google refresh failure; retry later.") from None
+                raise ReconnectRequired("Google authorization expired or was revoked; reconnect required.") from None
+            except TransportError:
+                raise AccountError("Temporary Google refresh failure; retry later.") from None
+            except Exception:
+                raise AccountError("Google authorization refresh failed; reconnect required.") from None
+            verify_account(settings, credentials)
+            store.save(credentials)
+    else:
+        verify_account(settings, credentials)
     return credentials
 
 
 def disconnect(settings: Settings) -> None:
-    """Revoke the grant before removing the stored token."""
+    """Block reads immediately; revoke before removing the stored token."""
     store = TokenStore(settings)
     credentials = store.load()
-    try:
-        response = requests.post(
-            REVOKE_URL,
-            data={"token": credentials.refresh_token},
-            timeout=15,
-            allow_redirects=False,
-        )
-    except requests.RequestException:
-        raise AccountError("Revocation could not be confirmed; retry or revoke in Google Account.") from None
-    if response.status_code != 200:
-        raise AccountError("Revocation could not be confirmed; retry or revoke in Google Account.")
-    store.clear()
+    _mark_disconnect_pending(settings)
+    with audit_operation(settings, "disconnect"):
+        try:
+            response = requests.post(
+                REVOKE_URL,
+                data={"token": credentials.refresh_token},
+                timeout=15,
+                allow_redirects=False,
+            )
+        except requests.RequestException:
+            raise AccountError("Revocation could not be confirmed; retry disconnect or revoke in Google Account.") from None
+        if response.status_code != 200:
+            raise AccountError("Revocation could not be confirmed; retry disconnect or revoke in Google Account.")
+        store.clear()
+        _pending_path(settings).unlink(missing_ok=True)
+
+
+def confirm_external_revocation(settings: Settings) -> None:
+    """Forget local credentials only after the owner confirms external revocation."""
+    if not _pending_path(settings).exists():
+        raise AccountError("No pending disconnect to resolve.")
+    with audit_operation(settings, "confirm_revoked"):
+        TokenStore(settings).clear()
+        _pending_path(settings).unlink(missing_ok=True)

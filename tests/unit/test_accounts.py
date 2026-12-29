@@ -144,3 +144,100 @@ def test_identity_route_stops_at_policy_deadline(settings, monkeypatch):
     with pytest.raises(accounts.AccountError, match="requires review"):
         accounts.verify_account(settings, credential())
     get.assert_not_called()
+
+
+def test_force_refresh_even_when_token_valid(settings, monkeypatch):
+    creds = Mock(valid=True)
+    store = Mock()
+    store.load.return_value = creds
+    monkeypatch.setattr(accounts, "TokenStore", Mock(return_value=store))
+    verify = Mock()
+    monkeypatch.setattr(accounts, "verify_account", verify)
+    assert accounts.connected_credentials(settings, force_refresh=True) is creds
+    creds.refresh.assert_called_once()
+    verify.assert_called_once_with(settings, creds)
+    store.save.assert_called_once_with(creds)
+
+
+def test_revoked_refresh_requires_reconnect(settings, monkeypatch):
+    from google.auth.exceptions import RefreshError
+    creds = Mock(valid=False)
+    creds.refresh.side_effect = RefreshError("invalid_grant", {"error": "invalid_grant"})
+    store = Mock()
+    store.load.return_value = creds
+    monkeypatch.setattr(accounts, "TokenStore", Mock(return_value=store))
+    with pytest.raises(accounts.ReconnectRequired, match="reconnect required"):
+        accounts.connected_credentials(settings)
+    store.save.assert_not_called()
+
+
+def test_temporary_refresh_failure_is_retryable(settings, monkeypatch):
+    from google.auth.exceptions import RefreshError
+    creds = Mock(valid=False)
+    creds.refresh.side_effect = RefreshError("provider unavailable", retryable=True)
+    store = Mock()
+    store.load.return_value = creds
+    monkeypatch.setattr(accounts, "TokenStore", Mock(return_value=store))
+    with pytest.raises(accounts.AccountError, match="retry later") as exc:
+        accounts.connected_credentials(settings)
+    assert not isinstance(exc.value, accounts.ReconnectRequired)
+    store.save.assert_not_called()
+
+
+def test_profile_401_requires_reconnect(settings, monkeypatch):
+    monkeypatch.setattr(accounts.requests, "get", Mock(return_value=SimpleNamespace(status_code=401)))
+    with pytest.raises(accounts.ReconnectRequired, match="reconnect required"):
+        accounts.verify_account(settings, credential())
+
+
+def test_failed_disconnect_blocks_reads_and_reconnection(settings, monkeypatch):
+    store = Mock()
+    store.load.return_value = credential()
+    monkeypatch.setattr(accounts, "TokenStore", Mock(return_value=store))
+    post = Mock(return_value=SimpleNamespace(status_code=503))
+    monkeypatch.setattr(accounts.requests, "post", post)
+    with pytest.raises(accounts.AccountError, match="Revocation could not be confirmed"):
+        accounts.disconnect(settings)
+    assert accounts._pending_path(settings).exists()
+    with pytest.raises(accounts.AccountError, match="Disconnect pending"):
+        accounts.connected_credentials(settings)
+    with pytest.raises(accounts.AccountError, match="Disconnect pending"):
+        accounts.connect(settings)
+    post.return_value.status_code = 200
+    accounts.disconnect(settings)
+    assert not accounts._pending_path(settings).exists()
+    store.clear.assert_called_once()
+
+
+def test_tampered_token_is_rejected(settings, monkeypatch):
+    from cryptography.fernet import Fernet
+    cipher = Fernet(Fernet.generate_key())
+    monkeypatch.setattr(accounts.TokenStore, "_cipher", lambda self, **kw: cipher)
+    store = accounts.TokenStore(settings)
+    store.save(credential())
+    store.path.write_bytes(b"tampered")
+    with pytest.raises(accounts.AccountError, match="reconnect required"):
+        store.load()
+
+
+def test_not_connected_after_local_token_removed(settings, monkeypatch):
+    from cryptography.fernet import Fernet
+    cipher = Fernet(Fernet.generate_key())
+    monkeypatch.setattr(accounts.TokenStore, "_cipher", lambda self, **kw: cipher)
+    store = accounts.TokenStore(settings)
+    store.save(credential())
+    store.clear()
+    with pytest.raises(accounts.AccountError, match="Not connected"):
+        accounts.connected_credentials(settings)
+
+
+def test_external_revocation_confirmation_requires_pending_disconnect(settings, monkeypatch):
+    store = Mock()
+    monkeypatch.setattr(accounts, "TokenStore", Mock(return_value=store))
+    with pytest.raises(accounts.AccountError, match="No pending disconnect"):
+        accounts.confirm_external_revocation(settings)
+    store.clear.assert_not_called()
+    accounts._mark_disconnect_pending(settings)
+    accounts.confirm_external_revocation(settings)
+    store.clear.assert_called_once()
+    assert not accounts._pending_path(settings).exists()

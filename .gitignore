@@ -4,6 +4,9 @@
 !.env.example
 credentials.json
 token.json
+oauth-token.enc
+connection-audit.jsonl
+disconnect-pending
 *.pem
 *.key
 
